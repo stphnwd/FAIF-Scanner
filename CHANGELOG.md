@@ -1,5 +1,11 @@
 # Change log
 
+## FAIF Scanner 26.4.1.1
+
+- Logging out of the admin page now ends the session on the server.
+- Admin sessions last 12 hours. The admin page then returns to the login form.
+- Changing the admin password ends all other admin sessions.
+
 ## FAIF Scanner 26.4.1.0
 
 - Built with Go 1.26, with all server modules updated.

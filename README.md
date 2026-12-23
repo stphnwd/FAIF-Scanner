@@ -1,6 +1,6 @@
 # FAIF Scanner
 
-**Version:** 26.4.1.0
+**Version:** 26.4.1.1
 
 Fork of [rdio-scanner](https://github.com/chuot/rdio-scanner) (v6.6.3) with audio-on-disk storage, bulk download, adjustable page size, and Radio Reference import.
 
@@ -72,6 +72,9 @@ The client address is then taken from `X-Forwarded-For`: the last entry that is 
 | Call upload | 128 MiB and 100 form fields, answered with status 413 above that |
 | Message from a listener | 1 MiB |
 | Admin login | 3 failed attempts per address, then a ten minute delay |
+| Admin session | 12 hours from the login, then a new login is needed |
+
+A session also ends on logout, on a restart of the server, after five newer logins, and when the admin password is changed from another session. The command line client keeps its token in a file and needs a new `login` command after 12 hours as well.
 
 ## Modifications vs upstream rdio-scanner
 

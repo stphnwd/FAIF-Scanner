@@ -342,22 +342,31 @@ export class RdioScannerAdminService implements OnDestroy {
     }
 
     async logout(): Promise<boolean> {
+        const headers = this.getHeaders();
+
+        // The page returns to its login form without waiting for the server.
+        this.configWebSocketClose();
+
+        this.token = '';
+
+        this.event.emit({ authenticated: this.authenticated });
+
         try {
-            this.ngHttpClient.post(
+            await firstValueFrom(this.ngHttpClient.post(
                 this.getUrl(url.logout),
                 null,
-                { headers: this.getHeaders(), responseType: 'text' },
-            );
-
-            this.configWebSocketClose();
-
-            this.token = '';
-
-            this.event.emit({ authenticated: this.authenticated });
+                { headers, responseType: 'text' },
+            ));
 
             return true;
 
         } catch (error) {
+            // The session had already ended. A new one may have begun since, so
+            // this must not reach errorHandler(), which clears the token.
+            if (error instanceof HttpErrorResponse && error.status === 401) {
+                return true;
+            }
+
             this.errorHandler(error);
 
             return false;
