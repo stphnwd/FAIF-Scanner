@@ -184,7 +184,7 @@ func (rr *RR) ConnectHandler(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Save     bool   `json:"save"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, maxAdminBodySize, &body); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
@@ -432,7 +432,7 @@ func (rr *RR) ImportHandler(w http.ResponseWriter, r *http.Request) {
 	systemID := uint(systemID64)
 
 	var req rrImportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, maxAdminBodySize, &req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}

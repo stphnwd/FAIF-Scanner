@@ -1,12 +1,12 @@
 # FAIF Scanner
 
-**Version:** 26.4.0.0
+**Version:** 26.4.1.0
 
 Fork of [rdio-scanner](https://github.com/chuot/rdio-scanner) (v6.6.3) with audio-on-disk storage, bulk download, adjustable page size, and Radio Reference import.
 
 ## Requirements
 
-- Go 1.18+
+- Go 1.26.12+
 - Node.js 20 LTS
 - GNU Make
 - Python 3.10+ (for RR sidecar)
@@ -54,6 +54,24 @@ Requires a RadioReference API key and Premium subscription.
 | Variable | Required | Description |
 |---|---|---|
 | `RR_APP_KEY` | No | RadioReference API key (fallback for admin UI) |
+
+## Behind a Reverse Proxy
+
+Set `trusted_proxies` in `rdio-scanner.ini` (in the base directory), or the `-trusted_proxies` flag, to the addresses or networks of your proxies, separated by commas:
+
+```ini
+trusted_proxies = 192.0.2.10, 198.51.100.0/24
+```
+
+The client address is then taken from `X-Forwarded-For`: the last entry that is not itself a trusted proxy. Without this setting the header is ignored and every client behind the proxy is logged with the address of the proxy.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| Call upload | 128 MiB and 100 form fields, answered with status 413 above that |
+| Message from a listener | 1 MiB |
+| Admin login | 3 failed attempts per address, then a ten minute delay |
 
 ## Modifications vs upstream rdio-scanner
 

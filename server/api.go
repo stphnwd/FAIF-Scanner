@@ -56,26 +56,33 @@ func (api *Api) CallUploadHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		mr := multipart.NewReader(r.Body, params["boundary"])
+		mr := multipart.NewReader(http.MaxBytesReader(w, r.Body, maxUploadSize), params["boundary"])
 
-		for {
+		for n := 0; ; n++ {
 			p, err := mr.NextPart()
 			if err == io.EOF {
 				break
-			} else if err != nil {
-				api.exitWithError(w, http.StatusExpectationFailed, fmt.Sprintf("multipart: %s\n", err.Error()))
+			} else if err == nil && n >= maxUploadParts {
+				err = errTooManyParts
+			}
+			if err != nil {
+				api.exitWithError(w, uploadErrorStatus(err), fmt.Sprintf("multipart: %s\n", err.Error()))
 				return
 			}
 
 			b, err := io.ReadAll(p)
 			if err != nil {
-				api.exitWithError(w, http.StatusExpectationFailed, fmt.Sprintf("ioread: %s\n", err.Error()))
+				api.exitWithError(w, uploadErrorStatus(err), fmt.Sprintf("ioread: %s\n", err.Error()))
 				return
 			}
 
 			switch p.FormName() {
 			case "key":
 				key = string(b)
+				if _, ok := api.Controller.Apikeys.GetApikey(key); !ok {
+					api.rejectKey(w, call)
+					return
+				}
 			default:
 				ParseMultipartContent(call, p, b)
 			}
@@ -94,25 +101,19 @@ func (api *Api) CallUploadHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *Api) HandleCall(key string, call *Call, w http.ResponseWriter) {
-	msg := []byte(fmt.Sprintf("Invalid API key for system %v talkgroup %v.\n", call.System, call.Talkgroup))
-
-	if apikey, ok := api.Controller.Apikeys.GetApikey(key); ok {
-		if apikey.HasAccess(call) {
-			api.Controller.Ingest <- call
-
-		} else {
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write(msg)
-			return
-		}
-
-	} else {
-		w.WriteHeader(http.StatusUnauthorized)
-		w.Write(msg)
+	if apikey, ok := api.Controller.Apikeys.GetApikey(key); !ok || !apikey.HasAccess(call) {
+		api.rejectKey(w, call)
 		return
 	}
 
+	api.Controller.Ingest <- call
+
 	w.Write([]byte("Call imported successfully.\n"))
+}
+
+func (api *Api) rejectKey(w http.ResponseWriter, call *Call) {
+	w.WriteHeader(http.StatusUnauthorized)
+	w.Write([]byte(fmt.Sprintf("Invalid API key for system %v talkgroup %v.\n", call.System, call.Talkgroup)))
 }
 
 func (api *Api) TrunkRecorderCallUploadHandler(w http.ResponseWriter, r *http.Request) {
@@ -134,28 +135,35 @@ func (api *Api) TrunkRecorderCallUploadHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		mr := multipart.NewReader(r.Body, params["boundary"])
+		mr := multipart.NewReader(http.MaxBytesReader(w, r.Body, maxUploadSize), params["boundary"])
 
 		parts := map[*multipart.Part][]byte{}
 
-		for {
+		for n := 0; ; n++ {
 			p, err := mr.NextPart()
 			if err == io.EOF {
 				break
-			} else if err != nil {
-				api.exitWithError(w, http.StatusExpectationFailed, fmt.Sprintf("multipart: %s", err.Error()))
+			} else if err == nil && n >= maxUploadParts {
+				err = errTooManyParts
+			}
+			if err != nil {
+				api.exitWithError(w, uploadErrorStatus(err), fmt.Sprintf("multipart: %s", err.Error()))
 				return
 			}
 
 			b, err := io.ReadAll(p)
 			if err != nil {
-				api.exitWithError(w, http.StatusExpectationFailed, fmt.Sprintf("ioread: %s", err.Error()))
+				api.exitWithError(w, uploadErrorStatus(err), fmt.Sprintf("ioread: %s", err.Error()))
 				return
 			}
 
 			switch p.FormName() {
 			case "key":
 				key = string(b)
+				if _, ok := api.Controller.Apikeys.GetApikey(key); !ok {
+					api.rejectKey(w, call)
+					return
+				}
 			case "meta":
 				if err := ParseTrunkRecorderMeta(call, b); err != nil {
 					api.exitWithError(w, http.StatusExpectationFailed, "Invalid call data")
@@ -188,4 +196,12 @@ func (api *Api) exitWithError(w http.ResponseWriter, status int, message string)
 
 	w.WriteHeader(status)
 	w.Write([]byte(fmt.Sprintf("%s\n", message)))
+}
+
+func uploadErrorStatus(err error) int {
+	if isTooLarge(err) {
+		return http.StatusRequestEntityTooLarge
+	}
+
+	return http.StatusExpectationFailed
 }

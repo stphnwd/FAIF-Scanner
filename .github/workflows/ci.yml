@@ -29,11 +29,67 @@ jobs:
           else
             echo "README.md version is $version but the current quarter is $cur_year.$cur_qtr (UTC). Bump it to $cur_year.$cur_qtr.0.0."; exit 1
           fi
-      - name: Placeholder for tests and lint
-        run: echo "Replace with real test and lint commands"
+
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Stand-in for the embedded client
+        run: mkdir -p webapp && touch webapp/index.html
+      - run: go vet ./...
+      - run: go test -race -timeout 5m ./...
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Build the client
+        working-directory: client
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Build the server with the client embedded
+        working-directory: server
+        run: CGO_ENABLED=0 go build -trimpath -o ../rdio-scanner .
+      - name: The built program starts and serves the client
+        run: |
+          mkdir data
+          ./rdio-scanner -base_dir "$PWD/data" -listen 127.0.0.1:3000 &
+          curl -sSf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ | grep 'Rdio Scanner' > /dev/null
+
+  # Not needed by promote: a flaw published between the pull request and the
+  # merge should show here, not hold back a tested commit.
+  govulncheck:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Stand-in for the embedded client
+        run: mkdir -p webapp && touch webapp/index.html
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   promote:
-    needs: checks
+    needs: [checks, server, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:

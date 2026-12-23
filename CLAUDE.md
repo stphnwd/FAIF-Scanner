@@ -49,6 +49,9 @@ Shortcut: run ./build.sh from /home/rdio/faif-scanner
 - server/call.go — audio stored on disk, audioPath column, 
   SaveAudioToDisk(), LoadAudioFromDisk()
 - server/database.go — migration 20260325000000 adds audioPath column
+- server/remoteaddr.go — trusted_proxies setting, client address
+- server/limits.go — size limits for uploads and messages
+- server/*_test.go — run `go test ./...` in server/ (needs any file in server/webapp/)
 - server/rr.go — Radio Reference API integration, credential storage,
   proxy endpoints to rr-sidecar
 - client/src/.../search component — bulk download (JSZip), 
