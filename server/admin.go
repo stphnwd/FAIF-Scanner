@@ -40,6 +40,9 @@ const (
 	adminAuthTimeout  = 10 * time.Second
 	adminWriteTimeout = 10 * time.Second
 	adminMaxTokens    = 5
+
+	// adminSessionLifetime is counted from the login and is not extended by use.
+	adminSessionLifetime = 12 * time.Hour
 )
 
 type Admin struct {
@@ -48,12 +51,17 @@ type Admin struct {
 	AttemptsMaxDelay time.Duration
 	Conns            map[*AdminConn]bool
 	Controller       *Controller
+	SessionLifetime  time.Duration
 	Tokens           []string
 
-	// mutex protects Attempts, Conns, Tokens and running. It is never held
-	// while the network or the database is used.
+	// mutex protects Attempts, Conns, Tokens, passwordChanges and running. It is
+	// never held while the network or the database is used.
 	mutex   sync.Mutex
 	running bool
+
+	// passwordChanges counts the password changes. A login that began before a
+	// change is refused after it.
+	passwordChanges uint
 
 	// configMutex serializes changes to the configuration and the reading of it.
 	configMutex sync.Mutex
@@ -96,6 +104,7 @@ func NewAdmin(controller *Controller) *Admin {
 		AttemptsMaxDelay: 10 * time.Minute,
 		Conns:            map[*AdminConn]bool{},
 		Controller:       controller,
+		SessionLifetime:  adminSessionLifetime,
 		Tokens:           []string{},
 	}
 }
@@ -123,7 +132,9 @@ func (admin *Admin) BroadcastConfig() {
 	}
 }
 
-func (admin *Admin) ChangePassword(currentPassword any, newPassword string) error {
+// ChangePassword sets a new admin password and ends every session except the
+// one of token.
+func (admin *Admin) ChangePassword(currentPassword any, newPassword string, token string) error {
 	var (
 		err  error
 		hash []byte
@@ -143,6 +154,9 @@ func (admin *Admin) ChangePassword(currentPassword any, newPassword string) erro
 	if hash, err = bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost); err != nil {
 		return err
 	}
+
+	// Also when saving fails, because the new password is in use from here on.
+	defer admin.endOtherSessions(token)
 
 	admin.Controller.Options.adminPassword = string(hash)
 	admin.Controller.Options.adminPasswordNeedChange = newPassword == defaults.adminPassword
@@ -418,6 +432,10 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		admin.mutex.Lock()
+		passwordChanges := admin.passwordChanges
+		admin.mutex.Unlock()
+
 		ok := false
 
 		switch v := m["password"].(type) {
@@ -442,7 +460,10 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{ID: id.String()})
+		token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(admin.SessionLifetime)),
+			ID:        id.String(),
+		})
 		sToken, err := token.SignedString([]byte(admin.Controller.Options.secret))
 
 		if err != nil {
@@ -450,7 +471,11 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		admin.addToken(sToken)
+		if !admin.addToken(sToken, passwordChanges) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
 		admin.clearAttempts(remoteAddr)
 
 		b, err := json.Marshal(map[string]any{
@@ -524,7 +549,7 @@ func (admin *Admin) PasswordHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err = admin.ChangePassword(currentPassword, newPassword); err != nil {
+		if err = admin.ChangePassword(currentPassword, newPassword, t); err != nil {
 			logError(errors.New("unable to change admin password, current password is invalid"))
 			w.WriteHeader(http.StatusExpectationFailed)
 			return
@@ -679,9 +704,15 @@ func (admin *Admin) ValidateToken(sToken string) bool {
 	return token.Valid
 }
 
-// addToken stores a token and drops the oldest ones above the maximum.
-func (admin *Admin) addToken(token string) {
+// addToken stores a token until the end of its lifetime and drops the oldest
+// ones above the maximum. It returns false when the password was changed after
+// passwordChanges was read.
+func (admin *Admin) addToken(token string, passwordChanges uint) bool {
 	admin.mutex.Lock()
+	if admin.passwordChanges != passwordChanges {
+		admin.mutex.Unlock()
+		return false
+	}
 	admin.Tokens = append(admin.Tokens, token)
 	dropped := []string{}
 	if n := len(admin.Tokens) - adminMaxTokens; n > 0 {
@@ -692,6 +723,11 @@ func (admin *Admin) addToken(token string) {
 	for _, t := range dropped {
 		admin.removeToken(t)
 	}
+
+	// Does nothing if the session has ended before.
+	time.AfterFunc(admin.SessionLifetime, func() { admin.removeToken(token) })
+
+	return true
 }
 
 // clearAttempts forgets the failed logins of an address after a good one.
@@ -732,6 +768,41 @@ func (admin *Admin) countAttempt(remoteAddr string) (allowed bool, first bool) {
 	return true, false
 }
 
+// endOtherSessions ends every session except the one of token, and makes sure
+// that a login still being checked against the previous password gets none.
+func (admin *Admin) endOtherSessions(token string) {
+	admin.mutex.Lock()
+	admin.passwordChanges++
+	conns := admin.dropTokens(func(t string) bool { return t != token })
+	admin.mutex.Unlock()
+
+	for _, c := range conns {
+		closeAdminSocket(c.conn)
+	}
+}
+
+// dropTokens removes the tokens that match, and returns their connections for
+// the caller to close. It needs the mutex to be held.
+func (admin *Admin) dropTokens(match func(token string) bool) []*AdminConn {
+	tokens := []string{}
+	for _, t := range admin.Tokens {
+		if !match(t) {
+			tokens = append(tokens, t)
+		}
+	}
+	admin.Tokens = tokens
+
+	conns := []*AdminConn{}
+	for c := range admin.Conns {
+		if match(c.token) {
+			conns = append(conns, c)
+			delete(admin.Conns, c)
+		}
+	}
+
+	return conns
+}
+
 // hasToken needs the mutex to be held.
 func (admin *Admin) hasToken(token string) bool {
 	for _, t := range admin.Tokens {
@@ -760,23 +831,7 @@ func (admin *Admin) register(c *AdminConn) bool {
 // removeToken ends a session and closes its connections.
 func (admin *Admin) removeToken(token string) {
 	admin.mutex.Lock()
-
-	tokens := []string{}
-	for _, t := range admin.Tokens {
-		if t != token {
-			tokens = append(tokens, t)
-		}
-	}
-	admin.Tokens = tokens
-
-	conns := []*AdminConn{}
-	for c := range admin.Conns {
-		if c.token == token {
-			conns = append(conns, c)
-			delete(admin.Conns, c)
-		}
-	}
-
+	conns := admin.dropTokens(func(t string) bool { return t == token })
 	admin.mutex.Unlock()
 
 	for _, c := range conns {
