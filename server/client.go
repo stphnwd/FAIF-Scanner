@@ -82,6 +82,8 @@ func (client *Client) Init(controller *Controller, request *http.Request, conn *
 			client.Conn.Close()
 		}()
 
+		client.Conn.SetReadLimit(maxListenerMessageSize)
+
 		client.Conn.SetReadDeadline(time.Now().Add(pongWait))
 
 		client.Conn.SetPongHandler(func(string) error {
@@ -174,7 +176,7 @@ func (client *Client) Init(controller *Controller, request *http.Request, conn *
 }
 
 func (client *Client) GetRemoteAddr() string {
-	return GetRemoteAddr(client.request)
+	return client.Controller.Config.GetRemoteAddr(client.request)
 }
 
 func (client *Client) SendConfig(groups *Groups, options *Options, systems *Systems, tags *Tags) {

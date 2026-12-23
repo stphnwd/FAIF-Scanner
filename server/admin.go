@@ -36,18 +36,50 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+const (
+	adminAuthTimeout  = 10 * time.Second
+	adminWriteTimeout = 10 * time.Second
+	adminMaxTokens    = 5
+)
+
 type Admin struct {
 	Attempts         AdminLoginAttempts
 	AttemptsMax      uint
 	AttemptsMaxDelay time.Duration
-	Broadcast        chan *[]byte
-	Conns            map[*websocket.Conn]bool
+	Conns            map[*AdminConn]bool
 	Controller       *Controller
-	Register         chan *websocket.Conn
 	Tokens           []string
-	Unregister       chan *websocket.Conn
-	mutex            sync.Mutex
-	running          bool
+
+	// mutex protects Attempts, Conns, Tokens and running. It is never held
+	// while the network or the database is used.
+	mutex   sync.Mutex
+	running bool
+
+	// configMutex serializes changes to the configuration and the reading of it.
+	configMutex sync.Mutex
+}
+
+// AdminConn is an admin page that has sent a valid token.
+type AdminConn struct {
+	conn  *websocket.Conn
+	token string
+	mutex sync.Mutex
+}
+
+func (c *AdminConn) write(b []byte) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	c.conn.SetWriteDeadline(time.Now().Add(adminWriteTimeout))
+
+	return c.conn.WriteMessage(websocket.TextMessage, b)
+}
+
+// closeAdminSocket sends the close code that makes the admin page return to its
+// login form instead of connecting again.
+func closeAdminSocket(conn *websocket.Conn) {
+	conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	conn.Close()
 }
 
 type AdminLoginAttempt struct {
@@ -61,21 +93,32 @@ func NewAdmin(controller *Controller) *Admin {
 	return &Admin{
 		Attempts:         AdminLoginAttempts{},
 		AttemptsMax:      uint(3),
-		AttemptsMaxDelay: time.Duration(time.Duration.Minutes(10)),
-		Broadcast:        make(chan *[]byte),
-		Conns:            make(map[*websocket.Conn]bool),
+		AttemptsMaxDelay: 10 * time.Minute,
+		Conns:            map[*AdminConn]bool{},
 		Controller:       controller,
-		Register:         make(chan *websocket.Conn),
 		Tokens:           []string{},
-		Unregister:       make(chan *websocket.Conn),
-		mutex:            sync.Mutex{},
 	}
 }
 
 func (admin *Admin) BroadcastConfig() {
-	if b, err := json.Marshal(admin.GetConfig()); err == nil {
-		for conn := range admin.Conns {
-			conn.WriteMessage(websocket.TextMessage, b)
+	admin.configMutex.Lock()
+	b, err := json.Marshal(admin.GetConfig())
+	admin.configMutex.Unlock()
+
+	if err != nil {
+		return
+	}
+
+	admin.mutex.Lock()
+	conns := make([]*AdminConn, 0, len(admin.Conns))
+	for conn := range admin.Conns {
+		conns = append(conns, conn)
+	}
+	admin.mutex.Unlock()
+
+	for _, conn := range conns {
+		if err := conn.write(b); err != nil {
+			admin.unregister(conn)
 		}
 	}
 }
@@ -126,26 +169,7 @@ func (admin *Admin) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		admin.Register <- conn
-
-		go func() {
-			conn.SetReadDeadline(time.Time{})
-
-			for {
-				_, b, err := conn.ReadMessage()
-				if err != nil {
-					break
-				}
-
-				if !admin.ValidateToken(string(b)) {
-					break
-				}
-			}
-
-			admin.Unregister <- conn
-
-			conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""))
-		}()
+		go admin.serveSocket(conn)
 
 	} else {
 		logError := func(err error) {
@@ -160,18 +184,21 @@ func (admin *Admin) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 
 		switch r.Method {
 		case http.MethodGet:
+			admin.configMutex.Lock()
+			defer admin.configMutex.Unlock()
+
 			admin.SendConfig(w)
 
 		case http.MethodPut:
 			m := map[string]any{}
-			err := json.NewDecoder(r.Body).Decode(&m)
+			err := decodeBody(w, r, maxAdminBodySize, &m)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 
-			admin.mutex.Lock()
-			defer admin.mutex.Unlock()
+			admin.configMutex.Lock()
+			defer admin.configMutex.Unlock()
 
 			admin.Controller.Dirwatches.Stop()
 
@@ -337,7 +364,7 @@ func (admin *Admin) LogsHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		m := map[string]any{}
-		err := json.NewDecoder(r.Body).Decode(&m)
+		err := decodeBody(w, r, maxAdminBodySize, &m)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -375,28 +402,15 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		m := map[string]any{}
 
-		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		if err := decodeBody(w, r, maxLoginBodySize, &m); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
-		remoteAddr := GetRemoteAddr(r)
+		remoteAddr := admin.Controller.Config.GetRemoteAddr(r)
 
-		attempt := admin.Attempts[remoteAddr]
-
-		if attempt == nil {
-			admin.Attempts[remoteAddr] = &AdminLoginAttempt{
-				Count: 1,
-				Date:  time.Now(),
-			}
-			attempt = admin.Attempts[remoteAddr]
-		} else {
-			attempt.Count++
-			attempt.Date = time.Now()
-		}
-
-		if attempt.Count > admin.AttemptsMax || time.Since(attempt.Date) < admin.AttemptsMaxDelay {
-			if attempt.Count == admin.AttemptsMax+1 {
+		if allowed, first := admin.countAttempt(remoteAddr); !allowed {
+			if first {
 				admin.Controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("too many login attempts for ip=\"%v\"", remoteAddr))
 			}
 
@@ -436,11 +450,8 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if len(admin.Tokens) < 5 {
-			admin.Tokens = append(admin.Tokens, sToken)
-		} else {
-			admin.Tokens = append(admin.Tokens[1:], sToken)
-		}
+		admin.addToken(sToken)
+		admin.clearAttempts(remoteAddr)
 
 		b, err := json.Marshal(map[string]any{
 			"passwordNeedChange": true,
@@ -449,12 +460,6 @@ func (admin *Admin) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(http.StatusExpectationFailed)
 			return
-		}
-
-		for k, v := range admin.Attempts {
-			if time.Since(v.Date) > admin.AttemptsMaxDelay {
-				delete(admin.Attempts, k)
-			}
 		}
 
 		w.Write(b)
@@ -472,11 +477,7 @@ func (admin *Admin) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		for k, v := range admin.Tokens {
-			if v == t {
-				admin.Tokens = append(admin.Tokens[:k], admin.Tokens[k+1:]...)
-			}
-		}
+		admin.removeToken(t)
 		w.WriteHeader(http.StatusOK)
 
 	default:
@@ -504,7 +505,7 @@ func (admin *Admin) PasswordHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		m := map[string]any{}
-		err := json.NewDecoder(r.Body).Decode(&m)
+		err := decodeBody(w, r, maxAdminBodySize, &m)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -563,38 +564,14 @@ func (admin *Admin) SendConfig(w http.ResponseWriter) {
 }
 
 func (admin *Admin) Start() error {
+	admin.mutex.Lock()
+	defer admin.mutex.Unlock()
+
 	if admin.running {
 		return errors.New("admin already running")
-	} else {
-		admin.running = true
 	}
 
-	go func() {
-		for {
-			select {
-			case data, ok := <-admin.Broadcast:
-				if !ok {
-					return
-				}
-
-				for conn := range admin.Conns {
-					err := conn.WriteMessage(websocket.TextMessage, *data)
-					if err != nil {
-						admin.Unregister <- conn
-					}
-				}
-
-			case conn := <-admin.Register:
-				admin.Conns[conn] = true
-
-			case conn := <-admin.Unregister:
-				if _, ok := admin.Conns[conn]; ok {
-					delete(admin.Conns, conn)
-					conn.Close()
-				}
-			}
-		}
-	}()
+	admin.running = true
 
 	return nil
 }
@@ -613,7 +590,7 @@ func (admin *Admin) UserAddHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		m := map[string]any{}
-		err := json.NewDecoder(r.Body).Decode(&m)
+		err := decodeBody(w, r, maxAdminBodySize, &m)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -653,7 +630,7 @@ func (admin *Admin) UserRemoveHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		m := map[string]any{}
-		err := json.NewDecoder(r.Body).Decode(&m)
+		err := decodeBody(w, r, maxAdminBodySize, &m)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -680,13 +657,10 @@ func (admin *Admin) UserRemoveHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (admin *Admin) ValidateToken(sToken string) bool {
-	found := false
-	for _, t := range admin.Tokens {
-		if t == sToken {
-			found = true
-			break
-		}
-	}
+	admin.mutex.Lock()
+	found := admin.hasToken(sToken)
+	admin.mutex.Unlock()
+
 	if !found {
 		return false
 	}
@@ -703,4 +677,153 @@ func (admin *Admin) ValidateToken(sToken string) bool {
 	}
 
 	return token.Valid
+}
+
+// addToken stores a token and drops the oldest ones above the maximum.
+func (admin *Admin) addToken(token string) {
+	admin.mutex.Lock()
+	admin.Tokens = append(admin.Tokens, token)
+	dropped := []string{}
+	if n := len(admin.Tokens) - adminMaxTokens; n > 0 {
+		dropped = append(dropped, admin.Tokens[:n]...)
+	}
+	admin.mutex.Unlock()
+
+	for _, t := range dropped {
+		admin.removeToken(t)
+	}
+}
+
+// clearAttempts forgets the failed logins of an address after a good one.
+func (admin *Admin) clearAttempts(remoteAddr string) {
+	admin.mutex.Lock()
+	defer admin.mutex.Unlock()
+
+	delete(admin.Attempts, remoteAddr)
+}
+
+// countAttempt counts a login before its password is checked, so that attempts
+// made at the same time are all counted. When it is not allowed, first is true
+// for the first refused one only. A refused attempt does not extend the delay.
+func (admin *Admin) countAttempt(remoteAddr string) (allowed bool, first bool) {
+	admin.mutex.Lock()
+	defer admin.mutex.Unlock()
+
+	for k, v := range admin.Attempts {
+		if time.Since(v.Date) >= admin.AttemptsMaxDelay {
+			delete(admin.Attempts, k)
+		}
+	}
+
+	attempt := admin.Attempts[remoteAddr]
+	if attempt == nil {
+		attempt = &AdminLoginAttempt{}
+		admin.Attempts[remoteAddr] = attempt
+	}
+
+	attempt.Count++
+
+	if attempt.Count > admin.AttemptsMax {
+		return false, attempt.Count == admin.AttemptsMax+1
+	}
+
+	attempt.Date = time.Now()
+
+	return true, false
+}
+
+// hasToken needs the mutex to be held.
+func (admin *Admin) hasToken(token string) bool {
+	for _, t := range admin.Tokens {
+		if t == token {
+			return true
+		}
+	}
+
+	return false
+}
+
+// register adds a connection, unless its token was removed in the meantime.
+func (admin *Admin) register(c *AdminConn) bool {
+	admin.mutex.Lock()
+	defer admin.mutex.Unlock()
+
+	if !admin.hasToken(c.token) {
+		return false
+	}
+
+	admin.Conns[c] = true
+
+	return true
+}
+
+// removeToken ends a session and closes its connections.
+func (admin *Admin) removeToken(token string) {
+	admin.mutex.Lock()
+
+	tokens := []string{}
+	for _, t := range admin.Tokens {
+		if t != token {
+			tokens = append(tokens, t)
+		}
+	}
+	admin.Tokens = tokens
+
+	conns := []*AdminConn{}
+	for c := range admin.Conns {
+		if c.token == token {
+			conns = append(conns, c)
+			delete(admin.Conns, c)
+		}
+	}
+
+	admin.mutex.Unlock()
+
+	for _, c := range conns {
+		closeAdminSocket(c.conn)
+	}
+}
+
+// serveSocket handles an admin websocket. The first message has to be a valid
+// token; the connection receives nothing before that.
+func (admin *Admin) serveSocket(conn *websocket.Conn) {
+	defer conn.Close()
+
+	conn.SetReadLimit(maxAdminMessageSize)
+	conn.SetReadDeadline(time.Now().Add(adminAuthTimeout))
+
+	_, b, err := conn.ReadMessage()
+	if err != nil {
+		return
+	}
+
+	c := &AdminConn{conn: conn, token: string(b)}
+
+	if !admin.ValidateToken(c.token) || !admin.register(c) {
+		closeAdminSocket(conn)
+		return
+	}
+	defer admin.unregister(c)
+
+	conn.SetReadDeadline(time.Time{})
+
+	for {
+		_, b, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+
+		if !admin.ValidateToken(string(b)) {
+			closeAdminSocket(conn)
+			return
+		}
+	}
+}
+
+func (admin *Admin) unregister(c *AdminConn) {
+	admin.mutex.Lock()
+	delete(admin.Conns, c)
+	admin.mutex.Unlock()
+
+	c.conn.Close()
 }

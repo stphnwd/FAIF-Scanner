@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -60,8 +61,10 @@ type Config struct {
 	SslCertFile      string
 	SslKeyFile       string
 	SslListen        string
+	TrustedProxies   string
 	daemon           *Daemon
 	newAdminPassword string
+	trustedProxies   []netip.Prefix
 }
 
 func NewConfig() *Config {
@@ -112,6 +115,7 @@ func NewConfig() *Config {
 	flag.StringVar(&config.SslCertFile, "ssl_cert_file", "", "ssl PEM formated certificate")
 	flag.StringVar(&config.SslKeyFile, "ssl_key_file", "", "ssl PEM formated key")
 	flag.StringVar(&config.SslListen, "ssl_listen", "", "listening address for ssl")
+	flag.StringVar(&config.TrustedProxies, "trusted_proxies", "", "comma separated addresses or networks of reverse proxies whose X-Forwarded-For header is used")
 	flag.Parse()
 
 	if !config.isBaseDirWritable() {
@@ -181,6 +185,10 @@ func NewConfig() *Config {
 			if v := cfg.Section("").Key("ssl_listen").String(); len(v) > 0 {
 				config.SslListen = v
 			}
+
+			if v := cfg.Section("").Key("trusted_proxies").String(); len(v) > 0 {
+				config.TrustedProxies = v
+			}
 		}
 
 		if !(config.DbType == DbTypeMariadb || config.DbType == DbTypeMysql || config.DbType == DbTypeSqlite) {
@@ -188,6 +196,8 @@ func NewConfig() *Config {
 			return nil
 		}
 	}
+
+	config.trustedProxies = parseTrustedProxies(config.TrustedProxies)
 
 	if *command != "" {
 		NewCommand(config.BaseDir).Do(*command)
@@ -292,6 +302,10 @@ func (config *Config) saveConfig() error {
 
 	if config.SslListen != "" {
 		ini = append(ini, fmt.Sprintf("ssl_listen = %s", config.SslListen))
+	}
+
+	if config.TrustedProxies != "" {
+		ini = append(ini, fmt.Sprintf("trusted_proxies = %s", config.TrustedProxies))
 	}
 
 	file, err := os.Create(config.GetConfigFilePath())
