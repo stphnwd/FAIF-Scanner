@@ -2,6 +2,8 @@
 
 There is two API endpoints available you can use to upload your audio files to [Rdio Scanner](https://github.com/chuot/rdio-scanner).
 
+An upload may be up to 128 MiB with up to 100 form fields; a larger one is answered with status 413. An unknown API key is answered with status 401 as soon as it is read, so sending the **key** field first avoids sending the audio for nothing.
+
 ## Endpoint: /api/call-upload
 
 This API is used by the **downstream** feature to received audio files from other [Rdio Scanner](https://github.com/chuot/rdio-scanner) instances.

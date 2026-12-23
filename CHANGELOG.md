@@ -1,5 +1,14 @@
 # Change log
 
+## FAIF Scanner 26.4.1.0
+
+- Built with Go 1.26, with all server modules updated.
+- New `trusted_proxies` setting. Behind a reverse proxy it is needed to see client addresses, see [README.md](README.md).
+- Admin sessions, the login delay and request size limits reworked.
+- An admin page whose session has ended now returns to the login form.
+- A new admin password can be at most 72 bytes long.
+- Tests, builds and `govulncheck` in CI.
+
 ## Version 6.6
 
 - From now on precompiled versions of macOS will be named as such instead of darwin.
